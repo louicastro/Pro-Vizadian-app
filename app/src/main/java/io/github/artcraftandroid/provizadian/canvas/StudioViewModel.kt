@@ -48,6 +48,11 @@ import io.github.artcraftandroid.provizadian.engine.PixelOperations
 import io.github.artcraftandroid.provizadian.engine.PluginCategory
 import io.github.artcraftandroid.provizadian.engine.PluginExecutionOutcome
 import io.github.artcraftandroid.provizadian.engine.PluginSandboxManager
+import io.github.artcraftandroid.provizadian.engine.QuickMenuAction
+import io.github.artcraftandroid.provizadian.engine.QuickMenuConfig
+import io.github.artcraftandroid.provizadian.engine.QuickShapeCandidate
+import io.github.artcraftandroid.provizadian.engine.QuickShapeFitter
+import io.github.artcraftandroid.provizadian.engine.QuickShapePoint
 import io.github.artcraftandroid.provizadian.engine.StabilizationConfig
 import io.github.artcraftandroid.provizadian.engine.StabilizationPreset
 import io.github.artcraftandroid.provizadian.engine.StabilizationProfile
@@ -59,9 +64,11 @@ import io.github.artcraftandroid.provizadian.engine.StylusCalibrationConfig
 import io.github.artcraftandroid.provizadian.engine.StylusHardware
 import io.github.artcraftandroid.provizadian.engine.StylusHardwareInfo
 import io.github.artcraftandroid.provizadian.engine.StylusTelemetrySnapshot
+import io.github.artcraftandroid.provizadian.engine.SymmetryMode
 import io.github.artcraftandroid.provizadian.engine.UndoSnapshot
 import io.github.artcraftandroid.provizadian.ui.PvTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -112,6 +119,41 @@ data class CanvasPresetSpec(
     val width: Int,
     val height: Int,
     val dpi: Int,
+)
+
+data class QuickShapeSession(
+    val layerId: String,
+    val candidates: List<QuickShapeCandidate>,
+    val selectedIndex: Int,
+    val meanPressure: Float,
+    val meanTiltX: Float,
+    val meanTiltY: Float,
+    val brushSnapshot: BrushPreset,
+) {
+    val current: QuickShapeCandidate get() = candidates[selectedIndex.coerceIn(0, candidates.lastIndex)]
+}
+
+data class ColorDropDragState(
+    val active: Boolean = false,
+    val screenX: Float = 0f,
+    val screenY: Float = 0f,
+    val canvasX: Float = 0f,
+    val canvasY: Float = 0f,
+    val scrubbingThreshold: Boolean = false,
+    val threshold: Float = 0.18f,
+    val anchorScreenX: Float = 0f,
+    val anchorCanvasX: Float = 0f,
+    val anchorCanvasY: Float = 0f,
+)
+
+data class EyedropperLoupeState(
+    val active: Boolean = false,
+    val screenX: Float = 0f,
+    val screenY: Float = 0f,
+    val canvasX: Float = 0f,
+    val canvasY: Float = 0f,
+    val sampledArgb: Int = 0xFF000000.toInt(),
+    val previousArgb: Int = 0xFF1A73E8.toInt(),
 )
 
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
@@ -209,6 +251,25 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     var stylusCalibration by mutableStateOf(StylusCalibrationConfig())
     var stylusTelemetry by mutableStateOf(StylusTelemetrySnapshot())
 
+    // Tactile Drawing UX: QuickShape, ColorDrop Drag, Loupe Eyedropper & QuickMenu
+    private val strokeRawSamples = ArrayList<QuickShapePoint>(128)
+    private var quickShapeBackup: Bitmap? = null
+    private val quickShapeDirtyRect = Rect()
+    var activeQuickShape by mutableStateOf<QuickShapeSession?>(null)
+    var colorDropState by mutableStateOf(ColorDropDragState())
+    var colorDropPreviewBitmap: Bitmap? = null
+        private set
+    private var colorDropPreviewJob: Job? = null
+    var lastColorDropThreshold by mutableFloatStateOf(0.18f)
+    var eyedropperLoupe by mutableStateOf(EyedropperLoupeState())
+    var isModifierHeld by mutableStateOf(false)
+    var preModifierTool: ToolMode? = null
+    var quickMenuConfig by mutableStateOf(QuickMenuConfig())
+    var showQuickMenu by mutableStateOf(false)
+    var quickMenuCenterScreen by mutableStateOf<Pair<Float, Float>?>(null)
+    var quickMenuEditingSlot by mutableStateOf<Int?>(null)
+    var fitCanvasCallback: (() -> Unit)? = null
+
     // Plugin Manager
     var restrictedPluginMode by mutableStateOf(true)
     var selectedPluginCategory by mutableStateOf<PluginCategory?>(null)
@@ -253,6 +314,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         stylusHardware = runCatching { StylusHardware.probeStylusCapabilities(application) }
             .getOrDefault(StylusHardwareInfo())
+        stylusCalibration = StylusCalibrationConfig.fromJson(prefs.getString("stylus_calibration_v1", "") ?: "")
+        quickMenuConfig = QuickMenuConfig.deserialize(prefs.getString("quick_menu_slots_v1", "") ?: "")
+        lastColorDropThreshold = prefs.getFloat("colordrop_threshold_v1", 0.18f).coerceIn(0.02f, 0.90f)
 
         loadPersistedBrushes()
         loadPersistedProfiles()
@@ -643,6 +707,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun closeDocumentAndRecycle() {
+        clearQuickShapeBackup()
+        clearColorDropPreview()
         layers.forEach { it.recycleAll() }
         layers.clear()
         val oldComp = compositedBitmap
@@ -673,6 +739,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     // -------------------------------------------------------------------------
 
     fun selectTool(tool: ToolMode) {
+        if (activeQuickShape != null) commitQuickShape()
         if (activeTool == ToolMode.TRANSFORM && tool != ToolMode.TRANSFORM) {
             // Cancel uncommitted live transform backup cleanly if user switches tools
             transformBackup?.let { if (!it.isRecycled) it.recycle() }
@@ -778,6 +845,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun onBeginStroke(sample: StrokeInputSample, snapshotTelemetry: StylusTelemetrySnapshot) {
+        if (activeQuickShape != null) commitQuickShape()
         stylusTelemetry = snapshotTelemetry
         val layer = currentLayer ?: return
         if (layer.bitmap.isRecycled) return
@@ -788,6 +856,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         strokeStartBackup?.let { if (!it.isRecycled) it.recycle() }
         strokeStartBackup = runCatching { layer.bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
         strokeDirtyRect.setEmpty()
+        strokeRawSamples.clear()
+        strokeRawSamples += QuickShapePoint(sample.x, sample.y, sample.pressure, sample.tiltX, sample.tiltY, sample.timeSec)
         stabilizer.config = activeStabilization
         brushRenderer.beginStroke()
         val first = stabilizer.start(sample)
@@ -799,6 +869,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         stylusTelemetry = snapshotTelemetry
         val layer = currentLayer ?: return
         if (layer.meta.locked || strokeStartBackup == null || layer.bitmap.isRecycled) return
+        if (activeQuickShape != null) return
+        val lastRaw = strokeRawSamples.lastOrNull()
+        if (lastRaw == null || kotlin.math.hypot(sample.x - lastRaw.x, sample.y - lastRaw.y) >= 1.5f) {
+            strokeRawSamples += QuickShapePoint(sample.x, sample.y, sample.pressure, sample.tiltX, sample.tiltY, sample.timeSec)
+        }
         val pts = stabilizer.process(sample)
         if (pts.isNotEmpty()) renderDabs(pts, notifyCompose = false)
     }
@@ -807,6 +882,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val layer = currentLayer ?: return
         val backup = strokeStartBackup ?: return
         strokeStartBackup = null
+        if (activeQuickShape != null) {
+            // Stroke already snapped live via stroke-end hold; transfer backup to quickShapeBackup for handle editing
+            clearQuickShapeBackup()
+            quickShapeBackup = backup
+            layer.refreshThumbnail()
+            documentRevision++
+            return
+        }
         val tail = stabilizer.finish()
         if (tail.isNotEmpty()) renderDabs(tail, notifyCompose = false)
         layer.refreshThumbnail()
@@ -816,6 +899,157 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             if (!backup.isRecycled) backup.recycle()
         }
         documentRevision++
+    }
+
+    // -------------------------------------------------------------------------
+    // QUICKSHAPE GEOMETRIC SNAP & LIVE HANDLE EDITING
+    // -------------------------------------------------------------------------
+
+    fun trySnapActiveStrokeToQuickShape(): Boolean {
+        if (!stylusCalibration.quickShapeEnabled || activeQuickShape != null) return false
+        val layer = currentLayer ?: return false
+        val backup = strokeStartBackup ?: return false
+        if (layer.bitmap.isRecycled || backup.isRecycled) return false
+        val candidates = QuickShapeFitter.analyze(strokeRawSamples)
+        if (candidates.isEmpty()) return false
+
+        val meanP = strokeRawSamples.map { it.pressure }.average().toFloat().coerceIn(0.15f, 1f)
+        val meanTx = strokeRawSamples.map { it.tiltX }.average().toFloat()
+        val meanTy = strokeRawSamples.map { it.tiltY }.average().toFloat()
+        val brushSnapshot = when (activeTool) {
+            ToolMode.ERASER -> currentBrush.copy(isEraser = true)
+            ToolMode.SMUDGE -> currentBrush.copy(smudgePull = maxOf(currentBrush.smudgePull, 0.72f))
+            else -> currentBrush
+        }
+
+        val session = QuickShapeSession(
+            layerId = layer.meta.id,
+            candidates = candidates,
+            selectedIndex = 0,
+            meanPressure = meanP,
+            meanTiltX = meanTx,
+            meanTiltY = meanTy,
+            brushSnapshot = brushSnapshot,
+        )
+        clearQuickShapeBackup()
+        quickShapeBackup = runCatching { backup.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+        quickShapeDirtyRect.set(strokeDirtyRect)
+        activeQuickShape = session
+        redrawQuickShapeSession(session)
+        statusBanner = "QuickShape: ${session.current.kind.label} snapped — drag handles or release & Edit Shape"
+        return true
+    }
+
+    fun updateQuickShapeHandle(handleIndex: Int, canvasX: Float, canvasY: Float) {
+        val session = activeQuickShape ?: return
+        val updatedCand = QuickShapeFitter.moveHandle(session.current, handleIndex, canvasX, canvasY)
+        val newList = session.candidates.toMutableList().apply { set(session.selectedIndex, updatedCand) }
+        val updated = session.copy(candidates = newList)
+        activeQuickShape = updated
+        redrawQuickShapeSession(updated)
+    }
+
+    fun switchQuickShapeCandidate(index: Int) {
+        val session = activeQuickShape ?: return
+        if (index !in session.candidates.indices || index == session.selectedIndex) return
+        val updated = session.copy(selectedIndex = index)
+        activeQuickShape = updated
+        redrawQuickShapeSession(updated)
+    }
+
+    private fun redrawQuickShapeSession(session: QuickShapeSession) {
+        val layer = layers.firstOrNull { it.meta.id == session.layerId } ?: return
+        val backup = quickShapeBackup ?: strokeStartBackup ?: return
+        if (layer.bitmap.isRecycled || backup.isRecycled) return
+
+        val prevDirty = Rect(quickShapeDirtyRect)
+        // Restore clean pre-stroke layer bitmap (clipped when previous dirty rect is known for speed)
+        val restoreCanvas = Canvas(layer.bitmap)
+        if (!prevDirty.isEmpty) {
+            restoreCanvas.save()
+            restoreCanvas.clipRect(prevDirty)
+            restoreCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+            restoreCanvas.drawBitmap(backup, 0f, 0f, null)
+            restoreCanvas.restore()
+        } else {
+            restoreCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+            restoreCanvas.drawBitmap(backup, 0f, 0f, null)
+        }
+
+        val stepPx = maxOf(2.5f, session.brushSnapshot.sizePx * session.brushSnapshot.spacing.coerceIn(0.06f, 0.8f) * 0.65f)
+        val pts = QuickShapeFitter.samplePointsForBrush(
+            candidate = session.current,
+            pressure = session.meanPressure,
+            tiltX = session.meanTiltX,
+            tiltY = session.meanTiltY,
+            stepPx = stepPx,
+        )
+        brushRenderer.beginStroke()
+        val sel = if (activeSelection.isActive) activeSelection else null
+        val newDirty = Rect()
+        pts.forEach { pt ->
+            val r = brushRenderer.stampPoint(
+                target = layer.bitmap,
+                point = pt,
+                brush = session.brushSnapshot,
+                activeColorArgb = activeColorArgb,
+                alphaLock = layer.meta.alphaLocked,
+                selection = sel,
+                symmetry = guides.symmetryMode,
+            )
+            if (r != null && !r.isEmpty) newDirty.union(r)
+        }
+        val combinedDirty = Rect(prevDirty).apply { union(newDirty) }
+        quickShapeDirtyRect.set(newDirty)
+        recompositeDocument(
+            dirtyRegion = if (combinedDirty.isEmpty) null else combinedDirty,
+            notifyCompose = false,
+        )
+    }
+
+    fun commitQuickShape() {
+        val session = activeQuickShape ?: return
+        activeQuickShape = null
+        val backup = quickShapeBackup
+        quickShapeBackup = null
+        val layer = layers.firstOrNull { it.meta.id == session.layerId }
+        if (layer != null && backup != null && !backup.isRecycled && !quickShapeDirtyRect.isEmpty) {
+            layer.refreshThumbnail()
+            commitUndoSnapshot(
+                layer.meta.id,
+                "QuickShape ${session.current.kind.label}",
+                backup,
+                Rect(quickShapeDirtyRect),
+            )
+        } else {
+            backup?.let { if (!it.isRecycled) it.recycle() }
+        }
+        quickShapeDirtyRect.setEmpty()
+        recompositeDocument(notifyCompose = true)
+    }
+
+    fun cancelQuickShape() {
+        val session = activeQuickShape ?: return
+        activeQuickShape = null
+        val backup = quickShapeBackup
+        quickShapeBackup = null
+        val layer = layers.firstOrNull { it.meta.id == session.layerId }
+        if (layer != null && backup != null && !backup.isRecycled && !layer.bitmap.isRecycled) {
+            Canvas(layer.bitmap).apply {
+                drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                drawBitmap(backup, 0f, 0f, null)
+            }
+            layer.refreshThumbnail()
+        }
+        backup?.let { if (!it.isRecycled) it.recycle() }
+        quickShapeDirtyRect.setEmpty()
+        recompositeDocument(notifyCompose = true)
+    }
+
+    private fun clearQuickShapeBackup() {
+        quickShapeBackup?.let { if (!it.isRecycled) it.recycle() }
+        quickShapeBackup = null
+        quickShapeDirtyRect.setEmpty()
     }
 
     private fun renderDabs(pts: List<StabilizedPoint>, notifyCompose: Boolean) {
@@ -848,43 +1082,184 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun sampleEyedropperAt(canvasX: Float, canvasY: Float) {
-        val bmp = compositedBitmap ?: return
-        if (bmp.isRecycled) return
+    fun samplePixelColorAt(canvasX: Float, canvasY: Float): Int? {
+        val bmp = compositedBitmap ?: return null
+        if (bmp.isRecycled) return null
         val x = canvasX.roundToInt().coerceIn(0, bmp.width - 1)
         val y = canvasY.roundToInt().coerceIn(0, bmp.height - 1)
         val pixel = bmp.getPixel(x, y)
-        if (Color.alpha(pixel) > 0) {
-            setActiveColor(pixel or (0xFF shl 24))
-            statusBanner = "Sampled ${ColorMath.toHexRgb(pixel)}"
+        return if (Color.alpha(pixel) > 0) (pixel or (0xFF shl 24)) else guides.backgroundColor
+    }
+
+    fun sampleEyedropperAt(canvasX: Float, canvasY: Float) {
+        val picked = samplePixelColorAt(canvasX, canvasY) ?: return
+        setActiveColor(picked)
+        statusBanner = "Sampled ${ColorMath.toHexRgb(picked)}"
+    }
+
+    fun beginEyedropperLoupe(screenX: Float, screenY: Float, canvasX: Float, canvasY: Float) {
+        val prev = activeColorArgb
+        val picked = samplePixelColorAt(canvasX, canvasY) ?: prev
+        eyedropperLoupe = EyedropperLoupeState(
+            active = true,
+            screenX = screenX,
+            screenY = screenY,
+            canvasX = canvasX,
+            canvasY = canvasY,
+            sampledArgb = picked,
+            previousArgb = prev,
+        )
+    }
+
+    fun moveEyedropperLoupe(screenX: Float, screenY: Float, canvasX: Float, canvasY: Float) {
+        val prev = if (eyedropperLoupe.active) eyedropperLoupe.previousArgb else activeColorArgb
+        val picked = samplePixelColorAt(canvasX, canvasY) ?: prev
+        eyedropperLoupe = eyedropperLoupe.copy(
+            active = true,
+            screenX = screenX,
+            screenY = screenY,
+            canvasX = canvasX,
+            canvasY = canvasY,
+            sampledArgb = picked,
+            previousArgb = prev,
+        )
+    }
+
+    fun finishEyedropperLoupe(commit: Boolean = true, restoreTool: ToolMode? = null) {
+        if (eyedropperLoupe.active && commit) {
+            setActiveColor(eyedropperLoupe.sampledArgb)
+            statusBanner = "Picked ${ColorMath.toHexRgb(eyedropperLoupe.sampledArgb)}"
+        }
+        eyedropperLoupe = eyedropperLoupe.copy(active = false)
+        if (restoreTool != null && restoreTool != activeTool) {
+            selectTool(restoreTool)
         }
     }
 
-    fun applyColorDropAt(canvasX: Float, canvasY: Float, threshold: Float = 0.16f) {
+    private fun resolveReferenceBoundaryBitmap(targetLayer: LayerNode): Bitmap? {
+        return layers.firstOrNull {
+            it.meta.isReference && it.meta.visible && !it.bitmap.isRecycled && it.meta.id != targetLayer.meta.id
+        }?.bitmap
+    }
+
+    fun applyColorDropAt(canvasX: Float, canvasY: Float, threshold: Float = lastColorDropThreshold) {
+        if (activeQuickShape != null) commitQuickShape()
         val layer = currentLayer ?: return
-        if (layer.meta.locked || layer.bitmap.isRecycled) return
+        if (layer.meta.locked) {
+            statusBanner = "Layer '${layer.meta.name}' is locked."
+            return
+        }
+        if (layer.bitmap.isRecycled) return
         val before = runCatching { layer.bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: return
-        val changed = runCatching {
-            PixelOperations.floodFill(
-                layer.bitmap,
-                canvasX.roundToInt(),
-                canvasY.roundToInt(),
-                activeColorArgb,
-                threshold,
+        val refBmp = resolveReferenceBoundaryBitmap(layer)
+        val bounds = runCatching {
+            PixelOperations.floodFillDetailed(
+                bitmap = layer.bitmap,
+                startX = canvasX.roundToInt(),
+                startY = canvasY.roundToInt(),
+                fillColor = activeColorArgb,
+                threshold = threshold,
+                referenceBoundaryBitmap = refBmp,
+                alphaLocked = layer.meta.alphaLocked,
             )
-        }.getOrDefault(false)
-        if (changed) {
+        }.getOrNull()
+        if (bounds != null && bounds.changed) {
+            lastColorDropThreshold = threshold.coerceIn(0.02f, 0.90f)
+            prefs.edit().putFloat("colordrop_threshold_v1", lastColorDropThreshold).apply()
             layer.refreshThumbnail()
             commitUndoSnapshot(
                 layer.meta.id,
-                "ColorDrop Fill",
+                if (refBmp != null) "ColorDrop (Ref Layer)" else "ColorDrop Fill",
                 before,
-                Rect(0, 0, layer.bitmap.width, layer.bitmap.height),
+                bounds.toRect(),
             )
-            recompositeDocument()
+            recompositeDocument(dirtyRegion = bounds.toRect(), notifyCompose = true)
         } else {
             if (!before.isRecycled) before.recycle()
         }
+    }
+
+    fun updateColorDropThresholdPreview(canvasX: Float, canvasY: Float, threshold: Float) {
+        val layer = currentLayer ?: return
+        if (layer.meta.locked || layer.bitmap.isRecycled) return
+        val clampedT = threshold.coerceIn(0.02f, 0.90f)
+        lastColorDropThreshold = clampedT
+        val fillColor = activeColorArgb
+        val alphaLocked = layer.meta.alphaLocked
+        val w = layer.bitmap.width
+        val h = layer.bitmap.height
+        val sx = canvasX.roundToInt()
+        val sy = canvasY.roundToInt()
+        if (sx !in 0 until w || sy !in 0 until h) return
+
+        // Snapshot arrays fast on UI thread before dispatching scanline flood fill off-thread
+        val targetPixels = IntArray(w * h).also { layer.bitmap.getPixels(it, 0, w, 0, 0, w, h) }
+        val refBmp = resolveReferenceBoundaryBitmap(layer)
+        val refPixels = refBmp?.let { IntArray(w * h).also { arr -> it.getPixels(arr, 0, w, 0, 0, w, h) } }
+
+        colorDropPreviewJob?.cancel()
+        colorDropPreviewJob = viewModelScope.launch(Dispatchers.Default) {
+            val origPixels = targetPixels.clone()
+            val bounds = PixelOperations.floodFillBuffer(
+                pixels = targetPixels,
+                width = w,
+                height = h,
+                startX = sx,
+                startY = sy,
+                fillColor = fillColor,
+                threshold = clampedT,
+                referencePixels = refPixels,
+                alphaLocked = alphaLocked,
+            )
+            val preview = if (bounds.changed) {
+                // Keep ONLY newly filled pixels in preview overlay so canvas composite stays untouched!
+                val maskPixels = IntArray(w * h)
+                val x0 = bounds.minX; val x1 = bounds.maxX
+                val y0 = bounds.minY; val y1 = bounds.maxY
+                for (yy in y0..y1) {
+                    val row = yy * w
+                    for (xx in x0..x1) {
+                        val idx = row + xx
+                        if (targetPixels[idx] != origPixels[idx]) {
+                            maskPixels[idx] = targetPixels[idx]
+                        }
+                    }
+                }
+                Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+                    setPixels(maskPixels, 0, w, 0, 0, w, h)
+                }
+            } else {
+                null
+            }
+            withContext(Dispatchers.Main) {
+                clearColorDropPreview()
+                colorDropPreviewBitmap = preview
+                documentRevision++
+            }
+        }
+    }
+
+    fun clearColorDropPreview() {
+        colorDropPreviewJob?.cancel()
+        colorDropPreviewJob = null
+        colorDropPreviewBitmap?.let { if (!it.isRecycled) it.recycle() }
+        colorDropPreviewBitmap = null
+    }
+
+    fun commitColorDropFromDrag() {
+        val st = colorDropState
+        clearColorDropPreview()
+        val threshold = st.threshold.coerceIn(0.02f, 0.90f)
+        val cx = if (st.scrubbingThreshold) st.anchorCanvasX else st.canvasX
+        val cy = if (st.scrubbingThreshold) st.anchorCanvasY else st.canvasY
+        colorDropState = ColorDropDragState(threshold = threshold)
+        applyColorDropAt(cx, cy, threshold)
+    }
+
+    fun cancelColorDropDrag() {
+        clearColorDropPreview()
+        colorDropState = ColorDropDragState(threshold = lastColorDropThreshold)
+        documentRevision++
     }
 
     /**
@@ -964,6 +1339,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun undo() {
+        if (activeQuickShape != null) commitQuickShape()
         val snap = undoStack.removeLastOrNull() ?: return
         val layer = layers.firstOrNull { it.meta.id == snap.layerId }
         if (layer != null) {
@@ -976,6 +1352,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun redo() {
+        if (activeQuickShape != null) commitQuickShape()
         val snap = redoStack.removeLastOrNull() ?: return
         val layer = layers.firstOrNull { it.meta.id == snap.layerId }
         if (layer != null) {
@@ -1084,6 +1461,73 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val node = layers.getOrNull(index) ?: return
         node.meta = transform(node.meta)
         recompositeDocument()
+    }
+
+    fun toggleReferenceLayer(index: Int) {
+        val target = layers.getOrNull(index) ?: return
+        val nextRef = !target.meta.isReference
+        for (i in layers.indices) {
+            layers[i].meta = layers[i].meta.copy(isReference = (i == index && nextRef))
+        }
+        statusBanner = if (nextRef) "Reference Layer set: '${target.meta.name}'" else "Reference Layer cleared"
+        recompositeDocument()
+    }
+
+    fun updateStylusCalibration(updated: StylusCalibrationConfig) {
+        stylusCalibration = updated
+        prefs.edit().putString("stylus_calibration_v1", updated.toJson().toString()).apply()
+    }
+
+    fun openQuickMenu(screenX: Float? = null, screenY: Float? = null) {
+        activePanel = StudioPanel.NONE
+        quickMenuEditingSlot = null
+        quickMenuCenterScreen = if (screenX != null && screenY != null) screenX to screenY else null
+        showQuickMenu = true
+    }
+
+    fun updateQuickMenuSlot(slotIndex: Int, action: QuickMenuAction) {
+        val next = quickMenuConfig.withSlotUpdated(slotIndex, action)
+        quickMenuConfig = next
+        prefs.edit().putString("quick_menu_slots_v1", next.serialize()).apply()
+    }
+
+    fun executeQuickMenuAction(action: QuickMenuAction) {
+        showQuickMenu = false
+        quickMenuEditingSlot = null
+        when (action) {
+            QuickMenuAction.FLIP_HORIZONTAL -> {
+                guides = guides.copy(flipHorizontal = !guides.flipHorizontal)
+                statusBanner = if (guides.flipHorizontal) "Canvas Flipped Horizontally" else "Flip Horizontal Reset"
+            }
+            QuickMenuAction.FLIP_VERTICAL -> {
+                guides = guides.copy(flipVertical = !guides.flipVertical)
+                statusBanner = if (guides.flipVertical) "Canvas Flipped Vertically" else "Flip Vertical Reset"
+            }
+            QuickMenuAction.CLEAR_LAYER -> clearActiveLayer()
+            QuickMenuAction.ALPHA_LOCK -> {
+                val l = currentLayer ?: return
+                updateLayerMeta(activeLayerIndex) { it.copy(alphaLocked = !it.alphaLocked) }
+                statusBanner = if (l.meta.alphaLocked) "Alpha Lock On" else "Alpha Lock Off"
+            }
+            QuickMenuAction.MERGE_DOWN -> mergeDownActiveLayer()
+            QuickMenuAction.REFERENCE_LAYER -> toggleReferenceLayer(activeLayerIndex)
+            QuickMenuAction.FIT_SCREEN -> fitCanvasCallback?.invoke() ?: run { fitRequestTrigger++ }
+            QuickMenuAction.UNDO -> undo()
+            QuickMenuAction.REDO -> redo()
+            QuickMenuAction.NEW_LAYER -> addLayer()
+            QuickMenuAction.DUPLICATE_LAYER, QuickMenuAction.COPY_LAYER -> duplicateActiveLayer()
+            QuickMenuAction.EYEDROPPER_LOUPE -> selectTool(ToolMode.EYEDROPPER)
+            QuickMenuAction.TOGGLE_ERASER -> selectTool(if (activeTool == ToolMode.ERASER) ToolMode.BRUSH else ToolMode.ERASER)
+            QuickMenuAction.SELECTION_TOOL -> selectTool(if (activeTool == ToolMode.SELECTION) ToolMode.BRUSH else ToolMode.SELECTION)
+            QuickMenuAction.TRANSFORM_TOOL -> {
+                if (activeTool == ToolMode.TRANSFORM) commitTransformSession() else selectTool(ToolMode.TRANSFORM)
+            }
+            QuickMenuAction.SYMMETRY_TOGGLE -> {
+                val nextSym = if (guides.symmetryMode == SymmetryMode.OFF) SymmetryMode.VERTICAL else SymmetryMode.OFF
+                guides = guides.copy(symmetryMode = nextSym)
+                statusBanner = "Symmetry: ${nextSym.label}"
+            }
+        }
     }
 
     fun toggleLayerMask(index: Int) {

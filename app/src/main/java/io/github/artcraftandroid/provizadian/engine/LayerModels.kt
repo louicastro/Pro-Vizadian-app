@@ -45,6 +45,7 @@ data class LayerMeta(
     val visible: Boolean = true,
     val locked: Boolean = false,
     val alphaLocked: Boolean = false,
+    val isReference: Boolean = false,
     val clipped: Boolean = false,
     val hasMask: Boolean = false,
     val maskEnabled: Boolean = true,
@@ -117,6 +118,16 @@ data class ActiveSelection(
     val inverted: Boolean = false,
     val isActive: Boolean = false,
 )
+
+data class FloodFillBounds(
+    val changed: Boolean,
+    val minX: Int,
+    val minY: Int,
+    val maxX: Int,
+    val maxY: Int,
+) {
+    fun toRect(): Rect = if (!changed) Rect() else Rect(minX, minY, maxX + 1, maxY + 1)
+}
 
 data class UndoSnapshot(
     val layerId: String,
@@ -400,52 +411,174 @@ object PixelOperations {
         bitmap.setPixels(pixels, 0, w, 0, 0, w, h)
     }
 
-    /** Low-memory scanline ColorDrop flood fill with Euclidean RGB+A tolerance threshold. */
-    fun floodFill(bitmap: Bitmap, startX: Int, startY: Int, fillColor: Int, threshold: Float = 0.16f): Boolean {
+    /**
+     * Low-memory scanline ColorDrop flood fill supporting optional Reference Layer boundaries,
+     * Alpha Lock enforcement, and tight dirty-region bounds tracking.
+     */
+    fun floodFill(
+        bitmap: Bitmap,
+        startX: Int,
+        startY: Int,
+        fillColor: Int,
+        threshold: Float = 0.16f,
+        referenceBoundaryBitmap: Bitmap? = null,
+        alphaLocked: Boolean = false,
+    ): Boolean = floodFillDetailed(
+        bitmap = bitmap,
+        startX = startX,
+        startY = startY,
+        fillColor = fillColor,
+        threshold = threshold,
+        referenceBoundaryBitmap = referenceBoundaryBitmap,
+        alphaLocked = alphaLocked,
+    ).changed
+
+    fun floodFillDetailed(
+        bitmap: Bitmap,
+        startX: Int,
+        startY: Int,
+        fillColor: Int,
+        threshold: Float = 0.16f,
+        referenceBoundaryBitmap: Bitmap? = null,
+        alphaLocked: Boolean = false,
+    ): FloodFillBounds {
         val w = bitmap.width
         val h = bitmap.height
-        if (startX !in 0 until w || startY !in 0 until h) return false
+        if (startX !in 0 until w || startY !in 0 until h) {
+            return FloodFillBounds(false, 0, 0, 0, 0)
+        }
         val pixels = IntArray(w * h)
         bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-        val seed = pixels[startY * w + startX]
-        if (seed == fillColor) return false
+        val refPixels: IntArray? = if (referenceBoundaryBitmap != null &&
+            !referenceBoundaryBitmap.isRecycled &&
+            referenceBoundaryBitmap.width == w &&
+            referenceBoundaryBitmap.height == h
+        ) {
+            IntArray(w * h).also { referenceBoundaryBitmap.getPixels(it, 0, w, 0, 0, w, h) }
+        } else {
+            null
+        }
+        val bounds = floodFillBuffer(
+            pixels = pixels,
+            width = w,
+            height = h,
+            startX = startX,
+            startY = startY,
+            fillColor = fillColor,
+            threshold = threshold,
+            referencePixels = refPixels,
+            alphaLocked = alphaLocked,
+        )
+        if (bounds.changed) {
+            bitmap.setPixels(pixels, 0, w, 0, 0, w, h)
+        }
+        return bounds
+    }
 
-        val sa = (seed ushr 24) and 0xFF
+    /** Pure-buffer scanline ColorDrop solver (testable on JVM) returning tight dirty bounds. */
+    fun floodFillBuffer(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        startX: Int,
+        startY: Int,
+        fillColor: Int,
+        threshold: Float = 0.16f,
+        referencePixels: IntArray? = null,
+        alphaLocked: Boolean = false,
+    ): FloodFillBounds {
+        if (startX !in 0 until width || startY !in 0 until height || pixels.size < width * height) {
+            return FloodFillBounds(false, 0, 0, 0, 0)
+        }
+        val seed = pixels[startY * width + startX]
+        val seedAlpha = (seed ushr 24) and 0xFF
+        if (alphaLocked && seedAlpha <= 8) return FloodFillBounds(false, 0, 0, 0, 0)
+        if (seed == fillColor) return FloodFillBounds(false, 0, 0, 0, 0)
+
+        val refSeed = if (referencePixels != null && referencePixels.size >= width * height) {
+            referencePixels[startY * width + startX]
+        } else {
+            0
+        }
+        val useRef = referencePixels != null && referencePixels.size >= width * height
+
+        val sa = seedAlpha
         val sr = (seed ushr 16) and 0xFF
         val sg = (seed ushr 8) and 0xFF
         val sb = seed and 0xFF
+
+        val ra = (refSeed ushr 24) and 0xFF
+        val rr = (refSeed ushr 16) and 0xFF
+        val rg = (refSeed ushr 8) and 0xFF
+        val rb = refSeed and 0xFF
+
         val maxDistSq = (threshold.coerceIn(0.01f, 0.95f) * 442f).let { it * it }
-        fun matches(c: Int): Boolean {
+        val visited = BooleanArray(width * height)
+
+        fun matches(idx: Int): Boolean {
+            if (visited[idx]) return false
+            val c = pixels[idx]
             if (c == fillColor) return false
-            val da = ((c ushr 24) and 0xFF) - sa
+            val ca = (c ushr 24) and 0xFF
+            if (alphaLocked && ca <= 8) return false
+            val da = ca - sa
             val dr = ((c ushr 16) and 0xFF) - sr
             val dg = ((c ushr 8) and 0xFF) - sg
             val db = (c and 0xFF) - sb
-            return (da * da + dr * dr + dg * dg + db * db) <= maxDistSq
+            if ((da * da + dr * dr + dg * dg + db * db) > maxDistSq) return false
+            if (useRef) {
+                val rc = referencePixels[idx]
+                val rda = ((rc ushr 24) and 0xFF) - ra
+                val rdr = ((rc ushr 16) and 0xFF) - rr
+                val rdg = ((rc ushr 8) and 0xFF) - rg
+                val rdb = (rc and 0xFF) - rb
+                if ((rda * rda + rdr * rdr + rdg * rdg + rdb * rdb) > maxDistSq) return false
+            }
+            return true
         }
-        if (!matches(seed)) return false
+
+        val startIdx = startY * width + startX
+        if (!matches(startIdx)) return FloodFillBounds(false, 0, 0, 0, 0)
 
         val spanQueue = ArrayDeque<Long>(256)
         spanQueue.addLast((startY.toLong() shl 32) or (startX.toLong() and 0xFFFFFFFFL))
 
+        var minX = startX
+        var maxX = startX
+        var minY = startY
+        var maxY = startY
+        var changed = false
+
         while (spanQueue.isNotEmpty()) {
             val packed = spanQueue.removeFirst()
             val y = (packed ushr 32).toInt()
-            var x = packed.toInt()
-            val row = y * w
-            if (!matches(pixels[row + x])) continue
+            val x = packed.toInt()
+            val row = y * width
+            if (!matches(row + x)) continue
 
             var lx = x
-            while (lx > 0 && matches(pixels[row + lx - 1])) lx--
+            while (lx > 0 && matches(row + lx - 1)) lx--
             var rx = x
-            while (rx + 1 < w && matches(pixels[row + rx + 1])) rx++
+            while (rx + 1 < width && matches(row + rx + 1)) rx++
+
+            if (lx < minX) minX = lx
+            if (rx > maxX) maxX = rx
+            if (y < minY) minY = y
+            if (y > maxY) maxY = y
 
             var spanAbove = false
             var spanBelow = false
             for (px in lx..rx) {
-                pixels[row + px] = fillColor
+                val idx = row + px
+                visited[idx] = true
+                pixels[idx] = if (alphaLocked) {
+                    (((pixels[idx] ushr 24) and 0xFF) shl 24) or (fillColor and 0x00FFFFFF)
+                } else {
+                    fillColor
+                }
+                changed = true
                 if (y > 0) {
-                    val mUp = matches(pixels[row - w + px])
+                    val mUp = matches(row - width + px)
                     if (!spanAbove && mUp) {
                         spanQueue.addLast(((y - 1).toLong() shl 32) or (px.toLong() and 0xFFFFFFFFL))
                         spanAbove = true
@@ -453,8 +586,8 @@ object PixelOperations {
                         spanAbove = false
                     }
                 }
-                if (y + 1 < h) {
-                    val mDn = matches(pixels[row + w + px])
+                if (y + 1 < height) {
+                    val mDn = matches(row + width + px)
                     if (!spanBelow && mDn) {
                         spanQueue.addLast(((y + 1).toLong() shl 32) or (px.toLong() and 0xFFFFFFFFL))
                         spanBelow = true
@@ -464,9 +597,7 @@ object PixelOperations {
                 }
             }
         }
-
-        bitmap.setPixels(pixels, 0, w, 0, 0, w, h)
-        return true
+        return FloodFillBounds(changed, minX, minY, maxX, maxY)
     }
 
     /** Generates all symmetric points on canvas according to active [SymmetryMode]. */

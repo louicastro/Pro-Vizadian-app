@@ -202,4 +202,128 @@ class StudioEngineTest {
         assertTrue(halftone is PluginExecutionOutcome.PixelBufferModified)
         assertTrue(buf.any { it == 0xFF16161A.toInt() } || buf.any { it == 0xFFF5F5F7.toInt() })
     }
+
+    @Test
+    fun quickShapeFitterDetectsLinesArcsCirclesEllipsesRectanglesAndTriangles() {
+        // 1. Line fit
+        val linePts = (0..24).map { i ->
+            QuickShapePoint(x = 20f + i * 12f, y = 100f + sin(i * 0.5f) * 2.5f)
+        }
+        val lineCands = QuickShapeFitter.analyze(linePts)
+        assertEquals(QuickShapeKind.LINE, lineCands.first().kind)
+        val lineBrushPts = QuickShapeFitter.samplePointsForBrush(lineCands.first(), stepPx = 5f)
+        assertTrue(lineBrushPts.size >= 30)
+
+        // 2. Circle fit & live center move
+        val circlePts = (0..48).map { i ->
+            val a = (i / 48.0) * kotlin.math.PI * 2.0
+            QuickShapePoint(
+                x = 300f + (kotlin.math.cos(a) * 120.0).toFloat() + sin(i * 0.7f) * 2f,
+                y = 300f + (kotlin.math.sin(a) * 120.0).toFloat(),
+            )
+        }
+        val circleCands = QuickShapeFitter.analyze(circlePts)
+        assertEquals(QuickShapeKind.CIRCLE, circleCands.first().kind)
+        val movedCircle = QuickShapeFitter.moveHandle(circleCands.first(), 0, 350f, 360f)
+        assertEquals(350f, movedCircle.handles[0].x, 0.1f)
+        assertEquals(360f, movedCircle.handles[0].y, 0.1f)
+
+        // 3. Elongated Ellipse fit
+        val ellipsePts = (0..48).map { i ->
+            val a = (i / 48.0) * kotlin.math.PI * 2.0
+            QuickShapePoint(
+                x = 400f + (kotlin.math.cos(a) * 200.0).toFloat(),
+                y = 400f + (kotlin.math.sin(a) * 70.0).toFloat(),
+            )
+        }
+        val ellipseCands = QuickShapeFitter.analyze(ellipsePts)
+        assertEquals(QuickShapeKind.ELLIPSE, ellipseCands.first().kind)
+
+        // 4. Rectangle fit & orthogonal corner handle resize
+        val rectPts = buildList {
+            for (i in 0..10) add(QuickShapePoint(100f + i * 20f, 100f))
+            for (i in 0..10) add(QuickShapePoint(300f, 100f + i * 14f))
+            for (i in 0..10) add(QuickShapePoint(300f - i * 20f, 240f))
+            for (i in 0..10) add(QuickShapePoint(100f, 240f - i * 14f))
+        }
+        val rectCands = QuickShapeFitter.analyze(rectPts)
+        assertEquals(QuickShapeKind.RECTANGLE, rectCands.first().kind)
+        assertEquals(4, rectCands.first().handles.size)
+
+        // 5. Triangle fit
+        val triPts = buildList {
+            for (i in 0..12) add(QuickShapePoint(200f + i * 10f, 300f - i * 15f))
+            for (i in 0..12) add(QuickShapePoint(320f + i * 10f, 120f + i * 15f))
+            for (i in 0..14) add(QuickShapePoint(440f - i * 17f, 300f))
+        }
+        val triCands = QuickShapeFitter.analyze(triPts)
+        assertEquals(QuickShapeKind.TRIANGLE, triCands.first().kind)
+    }
+
+    @Test
+    fun quickMenuConfigAndPalmSafeStylusDefaultsPersistCleanly() {
+        val cfg = QuickMenuConfig().withSlotUpdated(1, QuickMenuAction.UNDO).withSlotUpdated(4, QuickMenuAction.EYEDROPPER_LOUPE)
+        val restored = QuickMenuConfig.deserialize(cfg.serialize())
+        assertEquals(6, restored.slots.size)
+        assertEquals(QuickMenuAction.UNDO, restored.slots[1])
+        assertEquals(QuickMenuAction.EYEDROPPER_LOUPE, restored.slots[4])
+
+        val cal = StylusCalibrationConfig()
+        assertFalse(cal.fingerHoldEyedropperEnabled)
+        assertFalse(cal.threeFingerScrubClearEnabled)
+        assertTrue(cal.twoFingerTapUndoEnabled)
+        assertTrue(cal.threeFingerTapRedoEnabled)
+        assertTrue(cal.quickShapeEnabled)
+        assertEquals(StylusButtonAction.QUICK_MENU, cal.primaryButtonAction)
+        val calBack = StylusCalibrationConfig.fromJson(cal.copy(fingerHoldEyedropperEnabled = true, quickShapeHoldDelayMs = 450).toJson().toString())
+        assertTrue(calBack.fingerHoldEyedropperEnabled)
+        assertEquals(450, calBack.quickShapeHoldDelayMs)
+    }
+
+    @Test
+    fun floodFillBufferRespectsReferenceLayerBoundaryAlphaLockAndTightBounds() {
+        val w = 12
+        val h = 12
+        // Empty target layer + dark box boundary on Reference Layer from x=2..9, y=2..9
+        val target = IntArray(w * h) { 0x00000000 }
+        val ref = IntArray(w * h) { 0x00000000 }
+        for (i in 2..9) {
+            ref[2 * w + i] = 0xFF000000.toInt()
+            ref[9 * w + i] = 0xFF000000.toInt()
+            ref[i * w + 2] = 0xFF000000.toInt()
+            ref[i * w + 9] = 0xFF000000.toInt()
+        }
+        val blue = 0xFF0076FD.toInt()
+        val res = PixelOperations.floodFillBuffer(
+            pixels = target,
+            width = w,
+            height = h,
+            startX = 5,
+            startY = 5,
+            fillColor = blue,
+            threshold = 0.18f,
+            referencePixels = ref,
+            alphaLocked = false,
+        )
+        assertTrue(res.changed)
+        // Must fill strictly inside 3..8 and stop at reference box!
+        assertEquals(3, res.minX)
+        assertEquals(8, res.maxX)
+        assertEquals(3, res.minY)
+        assertEquals(8, res.maxY)
+        assertEquals(blue, target[5 * w + 5])
+        assertEquals(0x00000000, target[0])
+        assertEquals(0x00000000, target[2 * w + 5])
+
+        // Alpha Lock test: filling exterior transparent pixel does nothing, while filling opaque pixel updates only opaque patch
+        val lockedLayer = IntArray(w * h) { 0x00000000 }
+        for (y in 4..6) for (x in 4..6) lockedLayer[y * w + x] = 0xFFFF0000.toInt()
+        val emptySeed = PixelOperations.floodFillBuffer(lockedLayer, w, h, 1, 1, blue, alphaLocked = true)
+        assertFalse(emptySeed.changed)
+        val opaqueFill = PixelOperations.floodFillBuffer(lockedLayer, w, h, 5, 5, blue, alphaLocked = true)
+        assertTrue(opaqueFill.changed)
+        assertEquals(4, opaqueFill.minX)
+        assertEquals(6, opaqueFill.maxX)
+        assertEquals(0x00000000, lockedLayer[3 * w + 3])
+    }
 }

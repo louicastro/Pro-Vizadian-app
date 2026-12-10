@@ -10,11 +10,14 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
+import android.os.Handler
+import android.os.Looper
 import android.view.MotionEvent
 import android.view.View
 import androidx.input.motionprediction.MotionEventPredictor
 import io.github.artcraftandroid.provizadian.engine.GridGuideMode
 import io.github.artcraftandroid.provizadian.engine.PointerToolKind
+import io.github.artcraftandroid.provizadian.engine.QuickShapeFitter
 import io.github.artcraftandroid.provizadian.engine.SelectionShapeMode
 import io.github.artcraftandroid.provizadian.engine.StrokeInputSample
 import io.github.artcraftandroid.provizadian.engine.StylusButtonAction
@@ -23,6 +26,7 @@ import io.github.artcraftandroid.provizadian.engine.StylusTelemetrySnapshot
 import io.github.artcraftandroid.provizadian.engine.SymmetryMode
 import io.github.artcraftandroid.provizadian.ui.PvTheme
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -79,15 +83,59 @@ class CanvasSurfaceView(
         color = 0xFF0076FD.toInt()
         pathEffect = DashPathEffect(floatArrayOf(14f, 10f), 0f)
     }
+    private val quickShapeLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+        color = 0xCC00C7FF.toInt()
+    }
+    private val quickShapeHandleFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.WHITE
+    }
+    private val quickShapeHandleStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3.5f
+        color = 0xFF0076FD.toInt()
+    }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var activeStrokePointerId = -1
     private var isMultiTouchNav = false
+    private var maxMultiPointers = 0
     private var prevSpan = 0f
     private var prevAngle = 0f
     private var prevMidX = 0f
     private var prevMidY = 0f
     private var multiTouchStartMs = 0L
     private var multiTouchMoved = false
+    private var scrubReversals = 0
+    private var lastScrubDx = 0f
+
+    // QuickShape hold & interactive handle drag state
+    private var holdAnchorScreenX = 0f
+    private var holdAnchorScreenY = 0f
+    private var snappedDragActive = false
+    private var draggingQuickShapeHandleIndex = -1
+    private val quickShapeHoldRunnable = Runnable {
+        if (activeStrokePointerId != -1 && vm.activeQuickShape == null) {
+            if (vm.trySnapActiveStrokeToQuickShape()) {
+                snappedDragActive = true
+                invalidate()
+            }
+        }
+    }
+
+    // Palm-safe finger hold eyedropper & modifier loupe state
+    private var fingerHoldActive = false
+    private var modifierLoupeActive = false
+    private var prevStylusButtonMask = 0
+    private val fingerHoldRunnable = Runnable {
+        if (fingerHoldActive && activeStrokePointerId == -1 && !isMultiTouchNav) {
+            val (cx, cy) = screenToCanvas(holdAnchorScreenX, holdAnchorScreenY)
+            vm.beginEyedropperLoupe(holdAnchorScreenX, holdAnchorScreenY, cx, cy)
+            invalidate()
+        }
+    }
 
     // Selection gesture build state
     private var selStartX = 0f
@@ -149,13 +197,56 @@ class CanvasSurfaceView(
             canvas.drawRect(0f, 0f, bmp.width.toFloat(), bmp.height.toFloat(), checkerPaint)
         }
         canvas.drawBitmap(bmp, 0f, 0f, bitmapPaint)
+        vm.colorDropPreviewBitmap?.takeIf { !it.isRecycled }?.let { previewBmp ->
+            canvas.drawBitmap(previewBmp, 0f, 0f, bitmapPaint)
+        }
         canvas.drawRect(0f, 0f, bmp.width.toFloat(), bmp.height.toFloat(), borderPaint)
 
         drawGuidesOverlay(canvas, bmp.width.toFloat(), bmp.height.toFloat())
         if (vm.activeSelection.isActive) {
             canvas.drawPath(vm.activeSelection.path, selectionPaint)
         }
+        vm.activeQuickShape?.let { session ->
+            drawQuickShapeGuide(canvas, session)
+        }
         canvas.restore()
+    }
+
+    private fun drawQuickShapeGuide(canvas: Canvas, session: QuickShapeSession) {
+        val cand = session.current
+        val outline = QuickShapeFitter.previewOutlinePoints(cand)
+        if (outline.size >= 2) {
+            val path = Path()
+            path.moveTo(outline.first().first, outline.first().second)
+            for (i in 1 until outline.size) {
+                path.lineTo(outline[i].first, outline[i].second)
+            }
+            if (cand.closed) path.close()
+            quickShapeLinePaint.strokeWidth = (2.4f / vm.zoomScale.coerceAtLeast(0.25f))
+            canvas.drawPath(path, quickShapeLinePaint)
+        }
+        val handleRadius = (13f / vm.zoomScale.coerceAtLeast(0.25f))
+        quickShapeHandleStroke.strokeWidth = (3f / vm.zoomScale.coerceAtLeast(0.25f))
+        cand.handles.forEach { h ->
+            canvas.drawCircle(h.x, h.y, handleRadius, quickShapeHandleFill)
+            canvas.drawCircle(h.x, h.y, handleRadius, quickShapeHandleStroke)
+        }
+    }
+
+    private fun findHitQuickShapeHandle(screenX: Float, screenY: Float): Int {
+        val session = vm.activeQuickShape ?: return -1
+        val hitRadiusCanvas = 34f * resources.displayMetrics.density / vm.zoomScale.coerceAtLeast(0.25f)
+        val (cx, cy) = screenToCanvas(screenX, screenY)
+        var bestIdx = -1
+        var bestDist = hitRadiusCanvas
+        session.current.handles.forEachIndexed { idx, h ->
+            val d = hypot(cx - h.x, cy - h.y)
+            if (d <= bestDist) {
+                bestDist = d
+                bestIdx = idx
+            }
+        }
+        return bestIdx
     }
 
     private fun buildDocumentMatrix() {
@@ -171,12 +262,17 @@ class CanvasSurfaceView(
         docMatrix.invert(inverseMatrix)
     }
 
-    private fun screenToCanvas(sx: Float, sy: Float): Pair<Float, Float> {
+    fun screenToCanvas(sx: Float, sy: Float): Pair<Float, Float> {
         buildDocumentMatrix()
         mapPointsScratch[0] = sx
         mapPointsScratch[1] = sy
         inverseMatrix.mapPoints(mapPointsScratch)
         return mapPointsScratch[0] to mapPointsScratch[1]
+    }
+
+    override fun onDetachedFromWindow() {
+        cancelPendingHoldRunnables()
+        super.onDetachedFromWindow()
     }
 
     private fun drawGuidesOverlay(canvas: Canvas, w: Float, h: Float) {
@@ -247,6 +343,38 @@ class CanvasSurfaceView(
         }
     }
 
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (vm.inGallery || vm.compositedBitmap == null) return super.onGenericMotionEvent(event)
+        val cal = vm.stylusCalibration
+        val idx = event.actionIndex
+        val tool = StylusHardware.mapToolType(event.getToolType(idx))
+        if (tool == PointerToolKind.STYLUS || tool == PointerToolKind.ERASER_TIP) {
+            val btn = event.buttonState
+            val newlyPressed = btn and prevStylusButtonMask.inv()
+            prevStylusButtonMask = btn
+            if ((newlyPressed and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0) {
+                if (triggerStylusButton(cal.primaryButtonAction, event.getX(idx), event.getY(idx), isHover = true)) {
+                    return true
+                }
+            }
+            if ((newlyPressed and MotionEvent.BUTTON_STYLUS_SECONDARY) != 0) {
+                if (triggerStylusButton(cal.secondaryButtonAction, event.getX(idx), event.getY(idx), isHover = true)) {
+                    return true
+                }
+            }
+            if (event.actionMasked == MotionEvent.ACTION_HOVER_EXIT) {
+                prevStylusButtonMask = 0
+            }
+        }
+        return super.onGenericMotionEvent(event)
+    }
+
+    private fun cancelPendingHoldRunnables() {
+        mainHandler.removeCallbacks(quickShapeHoldRunnable)
+        mainHandler.removeCallbacks(fingerHoldRunnable)
+        fingerHoldActive = false
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         runCatching { requestUnbufferedDispatch(event) }
@@ -266,9 +394,18 @@ class CanvasSurfaceView(
         }
 
         if (event.pointerCount >= 2) {
+            cancelPendingHoldRunnables()
             if (activeStrokePointerId != -1) {
+                snappedDragActive = false
                 vm.onEndStroke()
                 activeStrokePointerId = -1
+            }
+            if (draggingQuickShapeHandleIndex != -1) {
+                draggingQuickShapeHandleIndex = -1
+            }
+            if (modifierLoupeActive || vm.eyedropperLoupe.active) {
+                vm.finishEyedropperLoupe(commit = false)
+                modifierLoupeActive = false
             }
             if (cal.fingerNavigationEnabled) {
                 handleMultiTouch(event)
@@ -280,29 +417,63 @@ class CanvasSurfaceView(
             MotionEvent.ACTION_DOWN -> {
                 val idx = event.actionIndex
                 if (StylusHardware.isPalmEvent(event, idx, cal.palmRejectionStrict)) return false
+                val sx = event.getX(idx)
+                val sy = event.getY(idx)
                 val tool = StylusHardware.mapToolType(event.getToolType(idx))
+                val (cx, cy) = screenToCanvas(sx, sy)
+
+                // Sidebar Modifier Pill + Pen/Pointer -> Instant Loupe Eyedropper (100% palm-safe)
+                if (vm.isModifierHeld) {
+                    modifierLoupeActive = true
+                    vm.beginEyedropperLoupe(sx, sy, cx, cy)
+                    invalidate()
+                    return true
+                }
+
+                // QuickShape post-lift handle hit testing
+                if (vm.activeQuickShape != null) {
+                    val hitIdx = findHitQuickShapeHandle(sx, sy)
+                    if (hitIdx >= 0) {
+                        draggingQuickShapeHandleIndex = hitIdx
+                        vm.updateQuickShapeHandle(hitIdx, cx, cy)
+                        invalidate()
+                        return true
+                    }
+                }
+
                 if (cal.stylusOnlyDrawing && tool == PointerToolKind.FINGER) {
                     isMultiTouchNav = false
-                    // Return true on ACTION_DOWN so 2nd finger pointer events still deliver for pan/pinch!
-                    return cal.fingerNavigationEnabled
+                    // Optional user opt-in for finger-hold eyedropper (OFF by default for max palm safety)
+                    if (cal.fingerHoldEyedropperEnabled) {
+                        fingerHoldActive = true
+                        holdAnchorScreenX = sx
+                        holdAnchorScreenY = sy
+                        mainHandler.removeCallbacks(fingerHoldRunnable)
+                        mainHandler.postDelayed(fingerHoldRunnable, 420L)
+                    }
+                    // Return true on ACTION_DOWN so 2nd/3rd finger pointer events deliver for nav/undo/redo
+                    return cal.fingerNavigationEnabled || cal.fingerHoldEyedropperEnabled
                 }
 
                 val btnMask = event.buttonState
-                if ((btnMask and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0) {
-                    if (triggerStylusButton(cal.primaryButtonAction, event.getX(idx), event.getY(idx))) {
+                val newlyBtn = btnMask and prevStylusButtonMask.inv()
+                prevStylusButtonMask = btnMask
+                if ((newlyBtn and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0) {
+                    if (triggerStylusButton(cal.primaryButtonAction, sx, sy, isHover = false)) {
                         return true
                     }
                 }
-                if ((btnMask and MotionEvent.BUTTON_STYLUS_SECONDARY) != 0) {
-                    if (triggerStylusButton(cal.secondaryButtonAction, event.getX(idx), event.getY(idx))) {
+                if ((newlyBtn and MotionEvent.BUTTON_STYLUS_SECONDARY) != 0) {
+                    if (triggerStylusButton(cal.secondaryButtonAction, sx, sy, isHover = false)) {
                         return true
                     }
                 }
 
-                val (cx, cy) = screenToCanvas(event.getX(idx), event.getY(idx))
                 when (vm.activeTool) {
                     ToolMode.EYEDROPPER -> {
-                        vm.sampleEyedropperAt(cx, cy)
+                        modifierLoupeActive = true
+                        vm.beginEyedropperLoupe(sx, sy, cx, cy)
+                        invalidate()
                         return true
                     }
                     ToolMode.FLOOD_FILL -> {
@@ -339,10 +510,17 @@ class CanvasSurfaceView(
                     }
                     else -> {
                         polyActive = false
+                        snappedDragActive = false
                         activeStrokePointerId = event.getPointerId(idx)
                         val sample = extractSample(event, idx, cx, cy)
                         val snap = updateTelemetry(event, idx, tool, sample.pressure)
                         vm.onBeginStroke(sample, snap)
+                        if (cal.quickShapeEnabled) {
+                            holdAnchorScreenX = sx
+                            holdAnchorScreenY = sy
+                            mainHandler.removeCallbacks(quickShapeHoldRunnable)
+                            mainHandler.postDelayed(quickShapeHoldRunnable, cal.quickShapeHoldDelayMs.toLong())
+                        }
                         invalidate()
                         return true
                     }
@@ -352,6 +530,23 @@ class CanvasSurfaceView(
             MotionEvent.ACTION_MOVE -> {
                 if (isMultiTouchNav && event.pointerCount >= 2) {
                     handleMultiTouch(event)
+                    return true
+                }
+                if (fingerHoldActive && !vm.eyedropperLoupe.active) {
+                    if (hypot(event.x - holdAnchorScreenX, event.y - holdAnchorScreenY) > 14f) {
+                        cancelPendingHoldRunnables()
+                    }
+                }
+                if (vm.eyedropperLoupe.active) {
+                    val (cx, cy) = screenToCanvas(event.x, event.y)
+                    vm.moveEyedropperLoupe(event.x, event.y, cx, cy)
+                    invalidate()
+                    return true
+                }
+                if (draggingQuickShapeHandleIndex != -1) {
+                    val (cx, cy) = screenToCanvas(event.x, event.y)
+                    vm.updateQuickShapeHandle(draggingQuickShapeHandleIndex, cx, cy)
+                    invalidate()
                     return true
                 }
                 if (vm.activeTool == ToolMode.SELECTION) {
@@ -391,13 +586,38 @@ class CanvasSurfaceView(
                 }
                 if (vm.activeTool == ToolMode.EYEDROPPER) {
                     val (cx, cy) = screenToCanvas(event.x, event.y)
-                    vm.sampleEyedropperAt(cx, cy)
+                    vm.moveEyedropperLoupe(event.x, event.y, cx, cy)
+                    invalidate()
                     return true
                 }
 
                 if (activeStrokePointerId == -1) return isMultiTouchNav
                 val pIdx = event.findPointerIndex(activeStrokePointerId)
                 if (pIdx < 0) return false
+                val sx = event.getX(pIdx)
+                val sy = event.getY(pIdx)
+                val (cx, cy) = screenToCanvas(sx, sy)
+
+                // If stroke already snapped via QuickShape hold, dragging before lift scales/rotates primary handle live!
+                if (snappedDragActive && vm.activeQuickShape != null) {
+                    val lastHandle = vm.activeQuickShape!!.current.handles.lastIndex
+                    if (lastHandle >= 0) {
+                        vm.updateQuickShapeHandle(lastHandle, cx, cy)
+                        invalidate()
+                    }
+                    return true
+                }
+
+                if (cal.quickShapeEnabled) {
+                    val dist = hypot(sx - holdAnchorScreenX, sy - holdAnchorScreenY)
+                    if (dist > 18f) {
+                        holdAnchorScreenX = sx
+                        holdAnchorScreenY = sy
+                        mainHandler.removeCallbacks(quickShapeHoldRunnable)
+                        mainHandler.postDelayed(quickShapeHoldRunnable, cal.quickShapeHoldDelayMs.toLong())
+                    }
+                }
+
                 val tool = StylusHardware.mapToolType(event.getToolType(pIdx))
                 if (tool == PointerToolKind.ERASER_TIP && vm.activeTool != ToolMode.ERASER) {
                     vm.selectTool(ToolMode.ERASER)
@@ -417,7 +637,6 @@ class CanvasSurfaceView(
                     vm.onMoveStroke(hSample, snap)
                 }
 
-                val (cx, cy) = screenToCanvas(event.getX(pIdx), event.getY(pIdx))
                 val sample = extractSample(event, pIdx, cx, cy)
                 val snap = updateTelemetry(event, pIdx, tool, sample.pressure)
                 vm.onMoveStroke(sample, snap)
@@ -426,16 +645,39 @@ class CanvasSurfaceView(
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                cancelPendingHoldRunnables()
+                prevStylusButtonMask = 0
+                if (vm.eyedropperLoupe.active) {
+                    val wasModifier = modifierLoupeActive
+                    modifierLoupeActive = false
+                    val restore = if (wasModifier && vm.activeTool == ToolMode.EYEDROPPER) ToolMode.BRUSH else null
+                    vm.finishEyedropperLoupe(commit = (action == MotionEvent.ACTION_UP), restoreTool = restore)
+                    invalidate()
+                    return true
+                }
+                if (draggingQuickShapeHandleIndex != -1) {
+                    draggingQuickShapeHandleIndex = -1
+                    vm.currentLayer?.refreshThumbnail()
+                    invalidate()
+                    return true
+                }
                 if (isMultiTouchNav) {
-                    if (!multiTouchMoved && (System.currentTimeMillis() - multiTouchStartMs) < 280L) {
-                        vm.undo()
+                    val dt = System.currentTimeMillis() - multiTouchStartMs
+                    if (!multiTouchMoved && dt < 280L) {
+                        if (maxMultiPointers == 2 && cal.twoFingerTapUndoEnabled) {
+                            vm.undo()
+                        } else if (maxMultiPointers >= 3 && cal.threeFingerTapRedoEnabled) {
+                            vm.redo()
+                        }
                     }
                     isMultiTouchNav = false
+                    maxMultiPointers = 0
                     invalidate()
                     return true
                 }
                 if (activeStrokePointerId != -1) {
                     activeStrokePointerId = -1
+                    snappedDragActive = false
                     vm.onEndStroke()
                     invalidate()
                 }
@@ -454,12 +696,19 @@ class CanvasSurfaceView(
     }
 
     private fun handleMultiTouch(event: MotionEvent) {
+        val cal = vm.stylusCalibration
         when (event.actionMasked) {
             MotionEvent.ACTION_POINTER_DOWN -> {
+                if (event.pointerCount > maxMultiPointers) {
+                    maxMultiPointers = event.pointerCount
+                }
                 if (event.pointerCount == 2) {
                     isMultiTouchNav = true
+                    maxMultiPointers = maxOf(maxMultiPointers, 2)
                     multiTouchStartMs = System.currentTimeMillis()
                     multiTouchMoved = false
+                    scrubReversals = 0
+                    lastScrubDx = 0f
                     prevSpan = hypot(event.getX(1) - event.getX(0), event.getY(1) - event.getY(0)).coerceAtLeast(1f)
                     prevAngle = atan2(event.getY(1) - event.getY(0), event.getX(1) - event.getX(0))
                     prevMidX = (event.getX(0) + event.getX(1)) * 0.5f
@@ -472,17 +721,33 @@ class CanvasSurfaceView(
                 val midX = (event.getX(0) + event.getX(1)) * 0.5f
                 val midY = (event.getY(0) + event.getY(1)) * 0.5f
 
+                val dx = midX - prevMidX
+                val dy = midY - prevMidY
                 val spanRatio = curSpan / prevSpan
-                val dMid = hypot(midX - prevMidX, midY - prevMidY)
-                if (dMid > 6f || kotlin.math.abs(spanRatio - 1f) > 0.03f) {
+                val dMid = hypot(dx, dy)
+                if (dMid > 6f || abs(spanRatio - 1f) > 0.03f) {
                     multiTouchMoved = true
+                }
+
+                // Palm-safe 3-finger horizontal scrub clear (disabled unless user explicitly enables in Settings)
+                if (cal.threeFingerScrubClearEnabled && event.pointerCount == 3 && abs(dx) > 10f && abs(dx) > abs(dy) * 1.4f) {
+                    if (lastScrubDx != 0f && ((dx > 0f && lastScrubDx < 0f) || (dx < 0f && lastScrubDx > 0f))) {
+                        scrubReversals++
+                        if (scrubReversals >= 3) {
+                            scrubReversals = 0
+                            vm.clearActiveLayer()
+                            vm.statusBanner = "3-Finger Scrub cleared active layer"
+                            invalidate()
+                        }
+                    }
+                    lastScrubDx = dx
                 }
 
                 vm.zoomScale = (vm.zoomScale * spanRatio).coerceIn(0.15f, 12f)
                 val dAngleDeg = ((curAngle - prevAngle) * 180f / PI.toFloat())
                 vm.canvasRotationDeg = (vm.canvasRotationDeg + dAngleDeg) % 360f
-                vm.panX += (midX - prevMidX)
-                vm.panY += (midY - prevMidY)
+                vm.panX += dx
+                vm.panY += dy
 
                 prevSpan = curSpan
                 prevAngle = curAngle
@@ -491,26 +756,56 @@ class CanvasSurfaceView(
                 invalidate()
             }
             MotionEvent.ACTION_POINTER_UP -> if (event.pointerCount <= 2) {
-                if (!multiTouchMoved && (System.currentTimeMillis() - multiTouchStartMs) < 280L) {
-                    vm.undo()
-                    invalidate()
+                val dt = System.currentTimeMillis() - multiTouchStartMs
+                if (!multiTouchMoved && dt < 280L) {
+                    if (maxMultiPointers == 2 && cal.twoFingerTapUndoEnabled) {
+                        vm.undo()
+                        invalidate()
+                    } else if (maxMultiPointers >= 3 && cal.threeFingerTapRedoEnabled) {
+                        vm.redo()
+                        invalidate()
+                    }
                 }
                 isMultiTouchNav = false
+                maxMultiPointers = 0
             }
         }
     }
 
-    private fun triggerStylusButton(action: StylusButtonAction, screenX: Float, screenY: Float): Boolean {
+    private fun triggerStylusButton(
+        action: StylusButtonAction,
+        screenX: Float,
+        screenY: Float,
+        isHover: Boolean,
+    ): Boolean {
         val (cx, cy) = screenToCanvas(screenX, screenY)
         return when (action) {
+            StylusButtonAction.QUICK_MENU -> {
+                vm.openQuickMenu(screenX, screenY)
+                true
+            }
             StylusButtonAction.EYEDROPPER -> {
-                vm.sampleEyedropperAt(cx, cy); true
+                if (isHover) {
+                    vm.sampleEyedropperAt(cx, cy)
+                } else {
+                    modifierLoupeActive = true
+                    vm.beginEyedropperLoupe(screenX, screenY, cx, cy)
+                    invalidate()
+                }
+                true
             }
             StylusButtonAction.ERASER_TOGGLE -> {
-                vm.selectTool(if (vm.activeTool == ToolMode.ERASER) ToolMode.BRUSH else ToolMode.ERASER); true
+                vm.selectTool(if (vm.activeTool == ToolMode.ERASER) ToolMode.BRUSH else ToolMode.ERASER)
+                true
             }
             StylusButtonAction.UNDO -> {
                 vm.undo(); true
+            }
+            StylusButtonAction.REDO -> {
+                vm.redo(); true
+            }
+            StylusButtonAction.CLEAR_LAYER -> {
+                vm.clearActiveLayer(); true
             }
             StylusButtonAction.BRUSH_SIZE_QUICK -> {
                 vm.activePanel = StudioPanel.BRUSH_LIBRARY; true

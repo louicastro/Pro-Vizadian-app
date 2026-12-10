@@ -75,8 +75,11 @@ Landscape or portrait, left- or right-handed, with a 9-mode stroke stabilizer th
 - `MotionEventPredictor` and unbuffered historical batching
 - Palm rejection using `FLAG_CANCELED` and touch major/minor thresholds
 - Stylus-only drawing mode
-- Two-finger pinch, pan, and rotate, with two-finger tap to undo
-- Barrel button remapping
+- Hold-at-end **QuickShape** snapping (`Line`, `Arc`, `Circle`, `Ellipse`, `Rectangle`, `Triangle`, `Polyline`) with active-brush re-stamping and live edit handles
+- Draggable **ColorDrop** with live horizontal threshold scrubbing and Reference Layer boundaries
+- Magnifying **Loupe Eyedropper** and customizable 6-slot **QuickMenu** radial wheel via S Pen barrel button or sidebar Square Modifier pill
+- Palm-safe gesture defaults (finger-hold eyedropper and 3-finger scrub clear off by default) with two-finger pinch/pan/rotate, 2-finger tap Undo, and 3-finger tap Redo
+- Dual S Pen barrel button remapping
 - Five-node pressure calibration curve
 
 </details>
@@ -94,7 +97,7 @@ Landscape or portrait, left- or right-handed, with a 9-mode stroke stabilizer th
 <details>
 <summary><b>🗂️ Layers, color, adjustments, and selection</b></summary>
 
-- Heap-bounded layers with groups, 13 blend modes, clipping and grayscale masks, and alpha lock
+- Heap-bounded layers with groups, **Reference Layer** toggle, 13 blend modes, clipping and grayscale masks, and alpha lock
 - Dirty-rect undo history
 - Color tools: HSV Disc, Classic Square, Harmony, Value, Swatches (`.aco`, `.swatches`), Gradient Stop Editor, and Gradient Map
 - Adjustments: HSB, Color Balance, fast O(W×H) Box Blur, Sharpen, and Noise
@@ -217,7 +220,9 @@ pro-vizadian/
 | Color harmonies and gradient stops | ✅ Passed | HSV ↔ ARGB accuracy and gradient interpolation |
 | OpenRaster (`.ora`) codec round-trip | ✅ Passed | Uncompressed `mimetype`, groups, opacity, visibility, blend modes |
 | Plugin sandbox and Restricted Mode | ✅ Passed | Category filtering, permission blocking, Manga Halftone filter pass |
-| Release and debug APK, `zipalign`, `apksigner` | ✅ Passed | Release `1.96 MB`, debug `12.35 MB` |
+| QuickShape fitter and Reference `ColorDrop` tests | ✅ Passed | Geometry detection, live handle dragging, Reference boundaries, Alpha Lock |
+| QuickMenu config and palm-safe stylus tests | ✅ Passed | 6-slot remapping, `MiniJson` round-trip, palm-safe gesture defaults |
+| Release and debug APK, `zipalign`, `apksigner` | ✅ Passed | `12/12` JVM tests passed; release `2.01 MB`, debug `12.71 MB` |
 | Android Lint (`lintVitalAnalyzeRelease`) | ⚠️ Skipped | Lint artifact not in the offline Gradle cache |
 | Physical tablet launch and stylus UI QA | 🧪 In testing | Needs on-device testing with a stylus |
 

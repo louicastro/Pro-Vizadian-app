@@ -217,6 +217,12 @@ fun ActionsPopover(
                     ) { Text("Stylus Hardware & Calibration", color = PvTheme.PrimaryText) }
 
                     Button(
+                        onClick = { vm.openQuickMenu() },
+                        colors = ButtonDefaults.buttonColors(containerColor = PvTheme.CardSurfaceAlt),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Open & Customize 6-Slot QuickMenu", color = PvTheme.PrimaryText) }
+
+                    Button(
                         onClick = { vm.activePanel = StudioPanel.PLUGIN_MANAGER },
                         colors = ButtonDefaults.buttonColors(containerColor = PvTheme.CardSurfaceAlt),
                         modifier = Modifier.fillMaxWidth(),
@@ -448,26 +454,56 @@ fun StylusDiagnosticsDialog(vm: StudioViewModel) {
                 val switchesCol: @Composable (Modifier) -> Unit = { mod ->
                     Column(modifier = mod, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         SwitchRow("Stylus-Only Drawing Mode", cal.stylusOnlyDrawing) {
-                            vm.stylusCalibration = cal.copy(stylusOnlyDrawing = it)
+                            vm.updateStylusCalibration(cal.copy(stylusOnlyDrawing = it))
                         }
                         SwitchRow("Two-Finger Canvas Navigation", cal.fingerNavigationEnabled) {
-                            vm.stylusCalibration = cal.copy(fingerNavigationEnabled = it)
+                            vm.updateStylusCalibration(cal.copy(fingerNavigationEnabled = it))
                         }
                         SwitchRow("Strict Palm Rejection", cal.palmRejectionStrict) {
-                            vm.stylusCalibration = cal.copy(palmRejectionStrict = it)
+                            vm.updateStylusCalibration(cal.copy(palmRejectionStrict = it))
+                        }
+                        SwitchRow("2-Finger Tap Undo", cal.twoFingerTapUndoEnabled) {
+                            vm.updateStylusCalibration(cal.copy(twoFingerTapUndoEnabled = it))
+                        }
+                        SwitchRow("3-Finger Tap Redo", cal.threeFingerTapRedoEnabled) {
+                            vm.updateStylusCalibration(cal.copy(threeFingerTapRedoEnabled = it))
+                        }
+                        SwitchRow("Finger-Hold Eyedropper (Off = Palm Safe)", cal.fingerHoldEyedropperEnabled) {
+                            vm.updateStylusCalibration(cal.copy(fingerHoldEyedropperEnabled = it))
+                        }
+                        SwitchRow("3-Finger Scrub Clear (Off = Palm Safe)", cal.threeFingerScrubClearEnabled) {
+                            vm.updateStylusCalibration(cal.copy(threeFingerScrubClearEnabled = it))
+                        }
+                        SwitchRow("QuickShape Hold-to-Snap", cal.quickShapeEnabled) {
+                            vm.updateStylusCalibration(cal.copy(quickShapeEnabled = it))
+                        }
+                        if (cal.quickShapeEnabled) {
+                            StudioSlider("QuickShape Hold Delay ${cal.quickShapeHoldDelayMs}ms", cal.quickShapeHoldDelayMs.toFloat(), 240f..700f) {
+                                vm.updateStylusCalibration(cal.copy(quickShapeHoldDelayMs = it.roundToInt()))
+                            }
                         }
                         SwitchRow("Pressure Sensitivity", cal.pressureSensitivityEnabled) {
-                            vm.stylusCalibration = cal.copy(pressureSensitivityEnabled = it)
+                            vm.updateStylusCalibration(cal.copy(pressureSensitivityEnabled = it))
                         }
                         SwitchRow("Tilt Sensitivity", cal.tiltSensitivityEnabled) {
-                            vm.stylusCalibration = cal.copy(tiltSensitivityEnabled = it)
+                            vm.updateStylusCalibration(cal.copy(tiltSensitivityEnabled = it))
                         }
                         Text("Stylus Primary Barrel Button", color = PvTheme.SecondaryText, fontSize = 11.sp)
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             StylusButtonAction.entries.forEach { act ->
                                 FilterChip(
                                     selected = cal.primaryButtonAction == act,
-                                    onClick = { vm.stylusCalibration = cal.copy(primaryButtonAction = act) },
+                                    onClick = { vm.updateStylusCalibration(cal.copy(primaryButtonAction = act)) },
+                                    label = { Text(act.label, fontSize = 10.sp) },
+                                )
+                            }
+                        }
+                        Text("Stylus Secondary Button", color = PvTheme.SecondaryText, fontSize = 11.sp)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            StylusButtonAction.entries.forEach { act ->
+                                FilterChip(
+                                    selected = cal.secondaryButtonAction == act,
+                                    onClick = { vm.updateStylusCalibration(cal.copy(secondaryButtonAction = act)) },
                                     label = { Text(act.label, fontSize = 10.sp) },
                                 )
                             }
@@ -495,16 +531,16 @@ fun StylusDiagnosticsDialog(vm: StudioViewModel) {
                             drawPath(path, PvTheme.BrandBlue, style = Stroke(3.dp.toPx()))
                         }
                         StudioSlider("Pressure Floor", cal.minPressureFloor, 0f..0.40f) {
-                            vm.stylusCalibration = cal.copy(minPressureFloor = it)
+                            vm.updateStylusCalibration(cal.copy(minPressureFloor = it))
                         }
                         StudioSlider("Pressure Ceiling", cal.maxPressureCeiling, 0.50f..1f) {
-                            vm.stylusCalibration = cal.copy(maxPressureCeiling = it)
+                            vm.updateStylusCalibration(cal.copy(maxPressureCeiling = it))
                         }
                         StudioSlider("Gain Multiplier", cal.pressureGain, 0.5f..2f) {
-                            vm.stylusCalibration = cal.copy(pressureGain = it)
+                            vm.updateStylusCalibration(cal.copy(pressureGain = it))
                         }
                         StudioSlider("Gamma Curve", cal.gamma, 0.4f..2.2f) {
-                            vm.stylusCalibration = cal.copy(gamma = it)
+                            vm.updateStylusCalibration(cal.copy(gamma = it))
                         }
                     }
                 }

@@ -34,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,8 +42,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -51,20 +57,28 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import io.github.artcraftandroid.provizadian.canvas.CanvasSurfaceView
+import io.github.artcraftandroid.provizadian.canvas.ColorDropDragState
 import io.github.artcraftandroid.provizadian.canvas.StudioPanel
 import io.github.artcraftandroid.provizadian.canvas.StudioViewModel
 import io.github.artcraftandroid.provizadian.canvas.ToolMode
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 @Composable
 fun CanvasWorkspace(vm: StudioViewModel) {
     var surfaceRef by remember { mutableStateOf<CanvasSurfaceView?>(null) }
+    var workspaceRootOffset by remember { mutableStateOf(Offset.Zero) }
 
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(PvTheme.CanvasSurround),
+            .background(PvTheme.CanvasSurround)
+            .onGloballyPositioned { workspaceRootOffset = it.positionInRoot() },
     ) {
+        val density = LocalDensity.current
+        val viewportWPx = with(density) { maxWidth.toPx() }
+        val viewportHPx = with(density) { maxHeight.toPx() }
         val compactHeight = maxHeight < 620.dp
         val compactWidth = maxWidth < 680.dp
 
@@ -76,9 +90,13 @@ fun CanvasWorkspace(vm: StudioViewModel) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
-                CanvasSurfaceView(ctx, vm).also { surfaceRef = it }
+                CanvasSurfaceView(ctx, vm).also {
+                    surfaceRef = it
+                    vm.fitCanvasCallback = { it.fitCanvasToViewport() }
+                }
             },
             update = { view ->
+                vm.fitCanvasCallback = { view.fitCanvasToViewport() }
                 @Suppress("UNUSED_EXPRESSION")
                 revision
                 @Suppress("UNUSED_EXPRESSION")
@@ -97,12 +115,14 @@ fun CanvasWorkspace(vm: StudioViewModel) {
             vm = vm,
             compactWidth = compactWidth,
             showCenterPill = maxWidth >= 760.dp,
+            workspaceRootOffset = workspaceRootOffset,
+            onMapScreenToCanvas = { sx, sy -> surfaceRef?.screenToCanvas(sx, sy) ?: (0f to 0f) },
             onGallery = { vm.saveAndReturnToGallery() },
             modifier = Modifier.align(Alignment.TopCenter),
         )
 
         // Responsive Left / Right-Handed Sidebar
-        val sliderHeight = if (compactHeight) 118.dp else PvTheme.SliderHeight
+        val sliderHeight = if (compactHeight) 104.dp else 138.dp
         StudioSideBar(
             vm = vm,
             sliderHeight = sliderHeight,
@@ -122,30 +142,42 @@ fun CanvasWorkspace(vm: StudioViewModel) {
             )
         }
 
-        // Transient HUD / busy toast
-        (vm.isBusyMessage ?: vm.statusBanner)?.let { msg ->
-            Row(
+        // QuickShape Edit Bar when a snapped shape is active for interactive vertex/type editing
+        val qsSession = vm.activeQuickShape
+        if (qsSession != null && !vm.showQuickMenu && !vm.colorDropState.active) {
+            QuickShapeEditBar(
+                vm = vm,
+                session = qsSession,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 16.dp)
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(PvTheme.TopBarSurface)
-                    .border(1.dp, PvTheme.PopoverEdge, RoundedCornerShape(20.dp))
-                    .padding(horizontal = 16.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                if (vm.isBusyMessage != null) {
-                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = PvTheme.BrandBlue)
-                }
-                Text(msg, color = PvTheme.PrimaryText, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (vm.isBusyMessage == null) {
-                    Text(
-                        "✕",
-                        color = PvTheme.SecondaryText,
-                        fontSize = 12.sp,
-                        modifier = Modifier.clickable { vm.statusBanner = null },
-                    )
+                    .padding(bottom = 20.dp, start = 16.dp, end = 16.dp),
+            )
+        } else {
+            // Transient HUD / busy toast
+            (vm.isBusyMessage ?: vm.statusBanner)?.let { msg ->
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 16.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(PvTheme.TopBarSurface)
+                        .border(1.dp, PvTheme.PopoverEdge, RoundedCornerShape(20.dp))
+                        .padding(horizontal = 16.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (vm.isBusyMessage != null) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = PvTheme.BrandBlue)
+                    }
+                    Text(msg, color = PvTheme.PrimaryText, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (vm.isBusyMessage == null) {
+                        Text(
+                            "✕",
+                            color = PvTheme.SecondaryText,
+                            fontSize = 12.sp,
+                            modifier = Modifier.clickable { vm.statusBanner = null },
+                        )
+                    }
                 }
             }
         }
@@ -202,6 +234,11 @@ fun CanvasWorkspace(vm: StudioViewModel) {
             StudioPanel.PLUGIN_MANAGER -> PluginManagerDialog(vm = vm)
             StudioPanel.NONE -> {}
         }
+
+        // Top-most floating Tactile UX overlays (ColorDrop droplet & threshold, Loupe Eyedropper, 6-slot QuickMenu)
+        ColorDropDragOverlay(vm = vm, viewportW = viewportWPx, viewportH = viewportHPx)
+        EyedropperLoupeOverlay(vm = vm, viewportW = viewportWPx, viewportH = viewportHPx)
+        QuickMenuRadialOverlay(vm = vm, viewportW = viewportWPx, viewportH = viewportHPx)
     }
 }
 
@@ -210,6 +247,8 @@ private fun StudioTopBar(
     vm: StudioViewModel,
     compactWidth: Boolean,
     showCenterPill: Boolean,
+    workspaceRootOffset: Offset,
+    onMapScreenToCanvas: (Float, Float) -> Pair<Float, Float>,
     onGallery: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -351,14 +390,142 @@ private fun StudioTopBar(
                 },
             )
             Spacer(Modifier.width(4.dp))
+            var pillRootPos by remember { mutableStateOf(Offset.Zero) }
+            val latestWorkspaceRoot by rememberUpdatedState(workspaceRootOffset)
+            val viewConfig = LocalViewConfiguration.current
+            val minDropY = with(LocalDensity.current) { 78.dp.toPx() }
             Box(
                 modifier = Modifier
                     .size(if (compactWidth) 26.dp else 30.dp)
+                    .onGloballyPositioned { pillRootPos = it.positionInRoot() }
                     .clip(CircleShape)
                     .background(Color(vm.activeColorArgb))
                     .border(2.dp, Color.White.copy(alpha = 0.85f), CircleShape)
-                    .clickable {
-                        vm.activePanel = if (vm.activePanel == StudioPanel.COLOR) StudioPanel.NONE else StudioPanel.COLOR
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            var dragged = false
+                            var scrubbing = false
+                            var holdStartMs = 0L
+                            var lastPos = down.position
+                            var scrubStartThreshold = vm.lastColorDropThreshold
+                            var lastPreviewedThreshold = -1f
+
+                            while (true) {
+                                val nextEvent = if (dragged && !scrubbing) {
+                                    withTimeoutOrNull(280L) { awaitPointerEvent() }
+                                } else {
+                                    awaitPointerEvent()
+                                }
+                                if (nextEvent == null) {
+                                    // Stationary hold timer expired -> activate live ColorDrop Threshold Scrub!
+                                    val posWs = (pillRootPos - latestWorkspaceRoot) + lastPos
+                                    val (cx, cy) = onMapScreenToCanvas(posWs.x, posWs.y)
+                                    val overCanvas = posWs.y > minDropY &&
+                                        cx in 0f..vm.canvasWidth.toFloat() &&
+                                        cy in 0f..vm.canvasHeight.toFloat()
+                                    if (overCanvas) {
+                                        scrubbing = true
+                                        scrubStartThreshold = vm.lastColorDropThreshold
+                                        lastPreviewedThreshold = scrubStartThreshold
+                                        vm.colorDropState = ColorDropDragState(
+                                            active = true,
+                                            screenX = posWs.x,
+                                            screenY = posWs.y,
+                                            canvasX = cx,
+                                            canvasY = cy,
+                                            scrubbingThreshold = true,
+                                            threshold = scrubStartThreshold,
+                                            anchorScreenX = posWs.x,
+                                            anchorCanvasX = cx,
+                                            anchorCanvasY = cy,
+                                        )
+                                        vm.updateColorDropThresholdPreview(cx, cy, scrubStartThreshold)
+                                    }
+                                    continue
+                                }
+
+                                val pt = nextEvent.changes.firstOrNull { it.id == down.id }
+                                    ?: nextEvent.changes.firstOrNull()
+                                    ?: break
+                                if (!pt.pressed) {
+                                    if (!dragged) {
+                                        vm.activePanel = if (vm.activePanel == StudioPanel.COLOR) StudioPanel.NONE else StudioPanel.COLOR
+                                    } else {
+                                        val posWs = (pillRootPos - latestWorkspaceRoot) + pt.position
+                                        val (cx, cy) = onMapScreenToCanvas(posWs.x, posWs.y)
+                                        val overCanvas = posWs.y > minDropY &&
+                                            cx in 0f..vm.canvasWidth.toFloat() &&
+                                            cy in 0f..vm.canvasHeight.toFloat()
+                                        if (scrubbing || overCanvas) {
+                                            vm.commitColorDropFromDrag()
+                                        } else {
+                                            vm.cancelColorDropDrag()
+                                        }
+                                    }
+                                    break
+                                }
+
+                                val dist = (pt.position - down.position).getDistance()
+                                if (!dragged && dist > viewConfig.touchSlop) {
+                                    dragged = true
+                                    holdStartMs = System.currentTimeMillis()
+                                    vm.activePanel = StudioPanel.NONE
+                                }
+                                if (dragged) {
+                                    pt.consume()
+                                    val posWs = (pillRootPos - latestWorkspaceRoot) + pt.position
+                                    val (cx, cy) = onMapScreenToCanvas(posWs.x, posWs.y)
+                                    if (!scrubbing) {
+                                        val step = (pt.position - lastPos).getDistance()
+                                        lastPos = pt.position
+                                        val overCanvas = posWs.y > minDropY &&
+                                            cx in 0f..vm.canvasWidth.toFloat() &&
+                                            cy in 0f..vm.canvasHeight.toFloat()
+                                        if (step > 8f || !overCanvas) {
+                                            holdStartMs = System.currentTimeMillis()
+                                        } else if (System.currentTimeMillis() - holdStartMs >= 280L) {
+                                            scrubbing = true
+                                            scrubStartThreshold = vm.lastColorDropThreshold
+                                            lastPreviewedThreshold = scrubStartThreshold
+                                            vm.colorDropState = ColorDropDragState(
+                                                active = true,
+                                                screenX = posWs.x,
+                                                screenY = posWs.y,
+                                                canvasX = cx,
+                                                canvasY = cy,
+                                                scrubbingThreshold = true,
+                                                threshold = scrubStartThreshold,
+                                                anchorScreenX = posWs.x,
+                                                anchorCanvasX = cx,
+                                                anchorCanvasY = cy,
+                                            )
+                                            vm.updateColorDropThresholdPreview(cx, cy, scrubStartThreshold)
+                                            continue
+                                        }
+                                        vm.colorDropState = vm.colorDropState.copy(
+                                            active = true,
+                                            screenX = posWs.x,
+                                            screenY = posWs.y,
+                                            canvasX = cx,
+                                            canvasY = cy,
+                                            threshold = vm.lastColorDropThreshold,
+                                        )
+                                    } else {
+                                        val st = vm.colorDropState
+                                        val nextT = (scrubStartThreshold + (posWs.x - st.anchorScreenX) / 400f).coerceIn(0.02f, 0.90f)
+                                        vm.colorDropState = st.copy(
+                                            screenX = posWs.x,
+                                            threshold = nextT,
+                                        )
+                                        if (abs(nextT - lastPreviewedThreshold) >= 0.02f) {
+                                            lastPreviewedThreshold = nextT
+                                            vm.updateColorDropThresholdPreview(st.anchorCanvasX, st.anchorCanvasY, nextT)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     },
             )
         }
@@ -413,20 +580,72 @@ private fun StudioSideBar(
             onValueChange = { vm.updateBrushSizeNormalized(it) },
         )
 
+        // Square Modifier Pill: Hold + Stylus touch = Loupe Eyedropper | Quick Tap = QuickMenu Radial Wheel
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(
+                    when {
+                        vm.isModifierHeld -> PvTheme.AccentCyan
+                        vm.showQuickMenu -> PvTheme.BrandBlue
+                        else -> PvTheme.CardSurfaceAlt
+                    },
+                )
+                .border(1.dp, PvTheme.PopoverEdge, RoundedCornerShape(8.dp))
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
+                        val downMs = System.currentTimeMillis()
+                        val hadEyedropperActiveBefore = vm.eyedropperLoupe.active
+                        vm.isModifierHeld = true
+                        var usedLoupeDuringHold = false
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            if (vm.eyedropperLoupe.active) usedLoupeDuringHold = true
+                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: ev.changes.firstOrNull() ?: break
+                            if (!ch.pressed) {
+                                val elapsed = System.currentTimeMillis() - downMs
+                                vm.isModifierHeld = false
+                                if (vm.eyedropperLoupe.active) {
+                                    vm.finishEyedropperLoupe(commit = true)
+                                } else if (!usedLoupeDuringHold && !hadEyedropperActiveBefore && elapsed < 360L) {
+                                    vm.openQuickMenu()
+                                }
+                                break
+                            }
+                        }
+                    }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(14.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .border(
+                        width = 2.dp,
+                        color = if (vm.isModifierHeld || vm.showQuickMenu) Color.White else PvTheme.PrimaryText,
+                        shape = RoundedCornerShape(3.dp),
+                    ),
+            )
+        }
+
         IconButton(
             onClick = {
                 vm.selectTool(if (vm.activeTool == ToolMode.EYEDROPPER) ToolMode.BRUSH else ToolMode.EYEDROPPER)
             },
             modifier = Modifier
-                .size(34.dp)
+                .size(32.dp)
                 .clip(RoundedCornerShape(8.dp))
                 .background(if (vm.activeTool == ToolMode.EYEDROPPER) PvTheme.BrandBlue else PvTheme.CardSurfaceAlt),
         ) {
             Icon(
                 PvIcons.Eyedropper,
-                contentDescription = "Eyedropper",
+                contentDescription = "Loupe Eyedropper",
                 tint = if (vm.activeTool == ToolMode.EYEDROPPER) Color.White else PvTheme.PrimaryText,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(17.dp),
             )
         }
 

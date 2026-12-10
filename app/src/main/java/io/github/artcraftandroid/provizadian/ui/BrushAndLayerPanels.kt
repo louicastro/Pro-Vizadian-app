@@ -614,6 +614,9 @@ fun LayersPopover(vm: StudioViewModel, modifier: Modifier = Modifier) {
                     LayerChip("Alpha Lock", activeLayer.meta.alphaLocked) {
                         vm.updateLayerMeta(vm.activeLayerIndex) { it.copy(alphaLocked = !it.alphaLocked) }
                     }
+                    LayerChip("Reference", activeLayer.meta.isReference) {
+                        vm.toggleReferenceLayer(vm.activeLayerIndex)
+                    }
                     LayerChip("Clip", activeLayer.meta.clipped) {
                         vm.updateLayerMeta(vm.activeLayerIndex) { it.copy(clipped = !it.clipped) }
                     }
@@ -676,9 +679,15 @@ fun LayersPopover(vm: StudioViewModel, modifier: Modifier = Modifier) {
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        val badges = buildList {
+                            add(node.meta.blendMode.label)
+                            add("${(node.meta.opacity * 100).roundToInt()}%")
+                            if (node.meta.isReference) add("REF")
+                            if (node.meta.alphaLocked) add("α-Lock")
+                        }.joinToString(" • ")
                         Text(
-                            text = "${node.meta.blendMode.label} • ${(node.meta.opacity * 100).roundToInt()}%",
-                            color = if (selected) Color.White.copy(alpha = 0.85f) else PvTheme.SecondaryText,
+                            text = badges,
+                            color = if (node.meta.isReference) PvTheme.AccentCyan else if (selected) Color.White.copy(alpha = 0.85f) else PvTheme.SecondaryText,
                             fontSize = 11.sp,
                             modifier = Modifier.clickable {
                                 val nextOrd = (node.meta.blendMode.ordinal + 1) % LayerBlendMode.entries.size
